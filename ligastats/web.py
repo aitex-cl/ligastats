@@ -4,6 +4,8 @@ Pantallas:
   /            Hoy: candidatas de hoy y mañana (foco por defecto, ?todas=1 para ver todo)
   /resultados  Candidatas ya jugadas con su resultado y el acierto contra el mínimo exigido
   /apuestas    Apuestas reales registradas (con botones de resultado)
+  /jornadas    Índice de jornadas con señales publicadas
+  /jornada/AAAA-MM-DD   Señales publicadas de la jornada (tarjetas menos 4.5 y más 2.5 / 3.5) con su resultado
   POST /api/apostar, /api/resultado   registran apuesta y resultado manual
 
 Escucha en 127.0.0.1:8011; nginx lo publica en https://stat.aitex.cl/.
@@ -21,13 +23,14 @@ from zoneinfo import ZoneInfo
 from starlette.applications import Starlette
 from starlette.middleware import Middleware
 from starlette.middleware.base import BaseHTTPMiddleware
-from starlette.responses import HTMLResponse, JSONResponse, Response
+from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 from starlette.requests import Request
 from starlette.routing import Route
 
 from . import apuestas as reg_apuestas
 from . import cuotas as reg_cuotas
 from . import config, db
+from . import publicadas as pub
 from .rendimiento import acierto_vs_minimo, rendimiento_apuestas
 
 TZ_CL = ZoneInfo(config.ZONA_HORARIA)
@@ -164,6 +167,9 @@ button.pri{background:var(--a);border-color:var(--a);color:#fff;font-weight:600}
 .enc{display:flex;justify-content:space-between;align-items:flex-start;gap:10px;flex-wrap:wrap}
 .enc .pie{margin-top:0}.enc .pie input{width:96px}
 .mb select{font:inherit;font-size:15px;padding:5px 8px;border:1px solid var(--b);border-radius:8px;background:var(--f);color:var(--t)}
+.tabla{overflow-x:auto;margin:6px 0 10px}.tabla table{min-width:860px}
+.tabla td{white-space:nowrap}.tabla td.par{white-space:normal;min-width:170px}
+.dud{color:var(--s);font-style:italic}
 .badge{display:inline-block;font-size:12px;padding:2px 8px;border-radius:999px;background:var(--a);color:#fff;margin:4px 4px 0 0}
 """
 
@@ -210,7 +216,8 @@ document.addEventListener('DOMContentLoaded',()=>document.querySelectorAll('.mb'
 def pagina(titulo: str, activa: str, cuerpo: str, ancho: bool = False) -> HTMLResponse:
     enlaces = "".join(
         f'<a href="{u}" class="{"on" if k == activa else ""}">{t}</a>'
-        for k, u, t in (("hoy", "/", "Hoy"), ("res", "/resultados", "Resultados"), ("ap", "/apuestas", "Mis apuestas")))
+        for k, u, t in (("hoy", "/", "Hoy"), ("res", "/resultados", "Resultados"), ("ap", "/apuestas", "Mis apuestas"),
+                        ("jor", "/jornadas", "Jornadas")))
     html = f"""<!doctype html><html lang="es"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex,nofollow">
 <title>{escape(titulo)}</title><style>{CSS}</style></head><body>
@@ -632,6 +639,137 @@ async def api_resultado(request: Request):
     return JSONResponse(r)
 
 
+# ------------------------------------------------------------------ jornadas (señales publicadas)
+DIAS = ("lun", "mar", "mié", "jue", "vie", "sáb", "dom")
+
+
+def _dia_hora(dt: datetime) -> str:
+    return f"{DIAS[dt.weekday()]} {dt.day} {dt:%H:%M}"
+
+
+def _fecha_corta(d: str) -> str:
+    x = date.fromisoformat(d)
+    return f"{DIAS[x.weekday()]} {x.day:02d}-{x.month:02d}-{x.year}"
+
+
+def _unidades(u) -> str:
+    return "—" if u is None else f"{u:+.2f} u".replace(".", ",")
+
+
+def tabla_resumen(res: dict, titulo: str, con_jornadas: int | None = None) -> str:
+    filas = []
+    for r in res.values():
+        if not isinstance(r, dict):
+            continue
+        clase = "" if not r["decididas"] else ("ok" if r["unidades"] >= 0 else "no")
+        extra = []
+        if r["pendientes"]:
+            extra.append(f'{r["pendientes"]} pend.')
+        if r["nulas"]:
+            extra.append(f'{r["nulas"]} nula{"s" if r["nulas"] > 1 else ""}')
+        filas.append(f'<tr><td>{escape(r["indicador"])}</td><td class="r">{r["senales"]}</td>'
+                     f'<td class="r">{r["aciertos"]} de {r["decididas"]}</td><td class="r">{pct(r["pct"])}</td>'
+                     f'<td class="r {clase}">{_unidades(r["unidades"]) if r["decididas"] else "—"}</td>'
+                     f'<td class="m">{" · ".join(extra)}</td></tr>')
+    sub = f' <span class="m">({con_jornadas} jornada{"s" if con_jornadas != 1 else ""})</span>' if con_jornadas else ""
+    return (f'<h2>{escape(titulo)}{sub}</h2><div class="tabla"><table style="min-width:560px"><tr><th>Indicador</th>'
+            f'<th class="r">Señales</th><th class="r">Aciertos</th><th class="r">%</th><th class="r">Resultado</th>'
+            f'<th></th></tr>' + "".join(filas) + "</table></div>")
+
+
+def tabla_senales(filas: list[dict], titulo: str) -> str:
+    if not filas:
+        return f'<h2>{escape(titulo)}</h2><p class="nota">Sin señales en esta jornada.</p>'
+    cuerpo = []
+    for s in filas:
+        inicio = hora_chile(s["fecha"], s["hora"])
+        if s["estado"] == "acertada":
+            res = f'<span class="ok">✓ acierto</span> <span class="m">({num(s["valor_real"], 0)})</span>'
+        elif s["estado"] == "fallada":
+            res = f'<span class="no">✗ fallo</span> <span class="m">({num(s["valor_real"], 0)})</span>'
+        elif s["estado"] == "nula":
+            res = '<span class="tag">nula</span>'
+        else:
+            res = '<span class="m">pendiente</span>'
+        tipo = ('<span class="dud" title="' + escape(s["motivo_dudosa"] or "") + '">Dudosa</span>'
+                if s["tipo"] == "dudosa" else "<b>Señal</b>")
+        cuerpo.append(
+            f'<tr><td>{tipo}</td><td>{_dia_hora(inicio)}</td><td>{NOMBRE_LIGA.get(s["liga"], s["liga"])}</td>'
+            f'<td class="par">{escape(s["local"])} – {escape(s["visita"])}</td>'
+            f'<td>{pub.NOMBRE_INDICADOR[s["indicador"]]}</td><td class="r">{num(s["cuota"])}</td>'
+            f'<td class="r">{pct(s["prob_modelo"])}</td><td class="r">{pct(s["prob_casa_sin_margen"])}</td>'
+            f'<td class="r">{100 * s["valor_esperado"]:+.0f} %</td><td>{escape(s["clase"] or "—")}</td>'
+            f'<td>{res}</td></tr>')
+    return (f'<h2>{escape(titulo)}</h2><div class="tabla"><table><tr><th>Tipo</th><th>Hora Chile</th><th>Liga</th>'
+            '<th>Partido</th><th>Línea</th><th class="r">Cuota</th><th class="r">Prob. modelo</th>'
+            '<th class="r">Prob. casa</th><th class="r">Valor esp.</th><th>Clase</th><th>Resultado</th></tr>'
+            + "".join(cuerpo) + "</table></div>")
+
+
+async def jornada_pagina(request):
+    fecha = request.path_params["fecha"]
+    try:
+        date.fromisoformat(fecha)
+    except ValueError:
+        resp = pagina("Jornada", "jor", '<div class="card">Fecha no válida (use AAAA-MM-DD).</div>')
+        resp.status_code = 404
+        return resp
+    d = pub.jornada(fecha)
+    if d["jornada"] != fecha:
+        return RedirectResponse(f'/jornada/{d["jornada"]}', status_code=302)
+    filas = d["senales"]
+    casas = sorted({s["casa"] for s in filas}) or ["Betano"]
+    cuerpo = [f'<p class="nota"><a class="sw" href="/jornadas">← Todas las jornadas</a></p>'
+              f'<h2 style="margin-top:4px">Jornada del {_fecha_corta(d["jornada"])}</h2>']
+    if not filas:
+        cuerpo.append('<div class="card">No hay señales publicadas en esta jornada.</div>')
+        return pagina("Jornada", "jor", "".join(cuerpo), ancho=True)
+    cuerpo.append(f'<p class="nota">{len(filas)} señales publicadas antes de cada partido, con cuotas de '
+                  f'{escape(", ".join(casas))}. Resultado a 1 unidad por señal (acierto = cuota − 1, fallo = −1). '
+                  'Tarjetas: roja = 2. Se liquidan solas con el resultado oficial (1 a 3 días después).</p>')
+    cuerpo.append(tabla_resumen(d["resumen"], "Resumen de la jornada"))
+    cuerpo.append(tabla_resumen({k: v for k, v in d["acumulado"].items() if k != "jornadas"},
+                                "Acumulado", d["acumulado"]["jornadas"]))
+    cuerpo.append(tabla_senales([s for s in filas if s["indicador"] == "menos45"],
+                                "Menos 4.5 tarjetas · partidos tranquilos"))
+    cuerpo.append(tabla_senales([s for s in filas if s["grupo"] == "mas"],
+                                "Más 2.5 / 3.5 tarjetas · partidos calientes"))
+    cuerpo.append('<p class="nota">Prob. casa = probabilidad de la casa sin su margen (con la cuota del otro lado). '
+                  'Valor esp. = prob. modelo × cuota − 1. Clase = local/visita según el ranking de tarjetas de la '
+                  'temporada (tercio alto de su liga = caliente). "Dudosa": menos 4.5 con modelo bajo 55 %, derbi o '
+                  'algún equipo caliente.</p>')
+    return pagina(f"Jornada {d['jornada']}", "jor", "".join(cuerpo), ancho=True)
+
+
+async def jornadas_pagina(request):
+    lista = pub.jornadas()
+    cuerpo = ['<p class="nota">Señales de tarjetas publicadas por jornada (sábado a lunes; los partidos de entre '
+              'semana cuentan para el sábado siguiente).</p>']
+    if not lista:
+        cuerpo.append('<div class="card">Aún no hay señales publicadas.</div>')
+        return pagina("Jornadas", "jor", "".join(cuerpo))
+    filas = []
+    for j in lista:
+        celdas = []
+        for clave in ("menos45_senal", "menos45_todas", "mas"):
+            r = j["resumen"][clave]
+            if not r["senales"]:
+                celdas.append('<td class="r m">—</td>')
+                continue
+            clase = "" if not r["decididas"] else ("ok" if r["unidades"] >= 0 else "no")
+            txt = f'{r["aciertos"]}/{r["decididas"]}' if r["decididas"] else f'{r["senales"]} pend.'
+            u = f' <span class="{clase}">{_unidades(r["unidades"])}</span>' if r["decididas"] else ""
+            celdas.append(f'<td class="r">{txt}{u}</td>')
+        filas.append(f'<tr><td><a class="sw" href="/jornada/{j["jornada"]}">{_fecha_corta(j["jornada"])}</a></td>'
+                     f'<td class="r">{j["senales"]}</td>{"".join(celdas)}</tr>')
+    cuerpo.append('<div class="tabla"><table style="min-width:620px"><tr><th>Jornada</th><th class="r">Señales</th>'
+                  '<th class="r">Menos 4.5 (señal)</th><th class="r">Menos 4.5 (con dudosas)</th>'
+                  '<th class="r">Más 2.5 / 3.5</th></tr>' + "".join(filas) + "</table></div>")
+    acum = pub.jornada(lista[0]["jornada"])["acumulado"]
+    cuerpo.append(tabla_resumen({k: v for k, v in acum.items() if k != "jornadas"}, "Acumulado", acum["jornadas"]))
+    return pagina("Jornadas", "jor", "".join(cuerpo))
+
+
 async def salud(request):
     return JSONResponse({"ok": True})
 
@@ -662,6 +800,7 @@ class Autenticacion(BaseHTTPMiddleware):
 
 def crear_app() -> Starlette:
     return Starlette(routes=[Route("/", hoy), Route("/resultados", resultados), Route("/apuestas", apuestas),
+                             Route("/jornadas", jornadas_pagina), Route("/jornada/{fecha}", jornada_pagina),
                              Route("/api/apostar", api_apostar, methods=["POST"]),
                              Route("/api/cuotas", api_cuotas, methods=["POST"]),
                              Route("/api/resultado", api_resultado, methods=["POST"]),

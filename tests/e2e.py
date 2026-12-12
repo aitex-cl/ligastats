@@ -22,7 +22,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from ligastats import config, db  # noqa: E402
 
 config.temporada_actual = lambda hoy=None: "2425"
-from ligastats import cargar, descargar, liquidar, rendimiento, senales  # noqa: E402
+from ligastats import cargar, descargar, liquidar, publicadas, ranking, rendimiento, senales  # noqa: E402
+from datetime import datetime, timezone  # noqa: E402
 
 class Silencioso(http.server.SimpleHTTPRequestHandler):
     def log_message(self, *a):
@@ -90,6 +91,70 @@ except sqlite3.DatabaseError:
     con.rollback()
     chequear(True, "apuesta inmutable")
 
+# 3b. ranking de tarjetas y señales publicadas
+rk = ranking.calcular(hoy=date(2025, 5, 16))
+print("   ranking:", rk)
+chequear(rk["ligas"].get("E0", {}).get("equipos") == 20 and rk["ligas"]["E0"]["caliente"] == 7
+         and rk["ligas"]["E0"]["limpio"] == 7, "ranking: tercios de la Premier (7/6/7)")
+chequear(all(j == e for j, e in ((publicadas.jornada_de("2025-05-17"), "2025-05-17"),
+                                 (publicadas.jornada_de("2025-05-19"), "2025-05-17"),
+                                 (publicadas.jornada_de("2025-05-20"), "2025-05-24"),
+                                 (publicadas.jornada_de("2025-05-23"), "2025-05-24"))), "jornada = sábado")
+antes = datetime(2025, 5, 16, 12, tzinfo=timezone.utc)
+menos = con.execute("SELECT * FROM proyecciones WHERE mercado='tarjetas' AND linea=4.5 AND lado='under' "
+                    "AND estado='pendiente' ORDER BY prob DESC LIMIT 2").fetchall()
+cuota_m = max(1.5, round(1.06 / menos[0]["prob"] + 0.005, 2))
+r = publicadas.registrar(menos[0]["id"] - 1, "menos45", cuota_m, "Betano", cuota_contraria=2.4, ahora=antes)
+s1 = r["senal"]
+chequear(r["ok"] and s1["proyeccion_id"] == menos[0]["id"] and s1["jornada"] == "2025-05-17"
+         and s1["prob_casa_sin_margen"] is not None and r["url"].endswith("/jornada/2025-05-17"),
+         f"registrar_senal menos 4.5 desde otra línea del partido ({s1['tipo']}, {s1['clase']})")
+chequear((s1["tipo"] == "dudosa") == ("caliente" in s1["clase"] or s1["prob_modelo"] < 0.55),
+         "menos 4.5 dudosa solo si hay equipo caliente o modelo < 55 %")
+r = publicadas.registrar(menos[0]["id"], "menos45", cuota_m, "Betano", ahora=antes)
+chequear(r.get("ya_registrada") and r["senal"]["id"] == s1["id"], "repetir la señal no la duplica")
+bajo = con.execute("SELECT id FROM proyecciones WHERE mercado='tarjetas' AND linea=4.5 AND lado='under' "
+                   "AND estado='pendiente' AND prob < 0.69 AND partido_id <> ? LIMIT 1",
+                   (menos[0]["partido_id"],)).fetchone()
+for args, desc in (((menos[1]["id"], "menos45", 1.40), "rechaza cuota bajo 1,50"),
+                   ((bajo["id"], "menos45", 1.50), "rechaza prob × cuota bajo 1,05")):
+    try:
+        publicadas.registrar(*args, ahora=antes); chequear(False, desc)
+    except ValueError:
+        chequear(True, desc)
+try:
+    publicadas.registrar(menos[1]["id"], "menos45", 3.0, ahora=datetime(2025, 6, 1, tzinfo=timezone.utc))
+    chequear(False, "rechaza señal con el partido ya empezado")
+except ValueError:
+    chequear(True, "rechaza señal con el partido ya empezado")
+mas = con.execute("SELECT * FROM proyecciones WHERE mercado='tarjetas' AND linea=3.5 AND lado='over' "
+                  "AND estado='pendiente' AND prob >= 0.6 AND partido_id <> ? ORDER BY prob DESC LIMIT 1",
+                  (menos[0]["partido_id"],)).fetchone()
+r = publicadas.registrar(mas["id"], "mas35", max(1.5, round(1.06 / mas["prob"] + 0.005, 2)), derbi=True, ahora=antes)
+chequear(r["ok"] and r["senal"]["grupo"] == "mas" and "derbi" in r["senal"]["clase"], "registrar_senal más 3.5 (derbi)")
+try:
+    publicadas.registrar(mas["id"], "mas25", 2.0, derbi=True, ahora=antes)
+    chequear(False, "una sola señal de 'más' por partido")
+except ValueError:
+    chequear(True, "una sola señal de 'más' por partido")
+frio = [q for q in con.execute(
+    "SELECT * FROM proyecciones WHERE mercado='tarjetas' AND linea=2.5 AND lado='over' AND estado='pendiente' "
+    "AND prob >= 0.6").fetchall()
+    if set(ranking.clases(con, q["liga"], (q["local"], q["visita"]), q["fecha"]).values()) <= {"limpio", "normal"}]
+if frio:
+    try:
+        publicadas.registrar(frio[0]["id"], "mas25", 2.5, ahora=antes)
+        chequear(False, "más sin equipo caliente ni derbi: rechazada")
+    except ValueError:
+        chequear(True, "más sin equipo caliente ni derbi: rechazada")
+for sql, desc in (("UPDATE senales_publicadas SET cuota=9.9", "señal publicada inmutable"),
+                  ("DELETE FROM senales_publicadas", "señal publicada no se borra")):
+    try:
+        con.execute(sql); con.commit(); chequear(False, desc)
+    except sqlite3.DatabaseError:
+        con.rollback()
+        chequear(True, desc)
+
 # 4. llegan los resultados
 for f in (SITIO / "reservados").glob("*.csv"):
     div, temp = f.stem.split("_")
@@ -108,6 +173,16 @@ except sqlite3.DatabaseError:
 ap = [dict(a) for a in con.execute("SELECT mercado, cuota, cuota_cierre, clv, estado, ganancia FROM apuestas")]
 print("   apuestas:", ap)
 chequear(all(a["estado"] != "pendiente" for a in ap), "apuestas liquidadas")
+
+pubs = [dict(x) for x in con.execute("SELECT estado, valor_real, cuota FROM senales_publicadas")]
+chequear(len(pubs) == 2 and all(x["estado"] != "pendiente" and x["valor_real"] is not None for x in pubs)
+         and r["senales_publicadas_liquidadas"] == 2, "señales publicadas liquidadas solas")
+jd = publicadas.jornada("2025-05-18")
+esperado = round(sum((x["cuota"] - 1) if x["estado"] == "acertada" else -1 for x in pubs), 2)
+obtenido = jd["resumen"]["menos45_todas"]["unidades"] + jd["resumen"]["mas"]["unidades"]
+chequear(jd["jornada"] == "2025-05-17" and abs(obtenido - esperado) < 0.011
+         and jd["acumulado"]["jornadas"] == 1, f"senales_jornada: resumen y unidades ({obtenido:+.2f})")
+chequear(len(publicadas.jornadas()) == 1, "índice de jornadas")
 
 # 5. rendimiento
 rp = rendimiento.rendimiento_proyecciones()

@@ -39,6 +39,26 @@ for f in filas:
     con.execute(f"INSERT INTO proyecciones ({campos}) VALUES ({','.join('?' * 17)})", f)
 con.execute(f"UPDATE proyecciones SET estado='acertada', valor_real=3 WHERE local='Everton' AND fecha='{ayer.isoformat()}'")
 con.execute(f"UPDATE proyecciones SET estado='fallada', valor_real=6 WHERE local='Bayern' AND fecha='{ayer.isoformat()}'")
+# señales publicadas de la jornada (sábado más reciente) para la página /jornada
+sab = hoy - timedelta(days=(hoy.weekday() - 5) % 7)
+cols = ("jornada, creada_en, proyeccion_id, partido_id, liga, fecha, hora, local, visita, indicador, grupo, lado, "
+        "linea, casa, cuota, cuota_contraria, prob_modelo, prob_casa_sin_margen, valor_esperado, clase, tipo, "
+        "motivo_dudosa")
+pid_ev = con.execute("SELECT id FROM proyecciones WHERE local='Everton' AND fecha=?", (ayer.isoformat(),)).fetchone()[0]
+pid_bay = con.execute("SELECT id FROM proyecciones WHERE local='Bayern' AND fecha=?", (ayer.isoformat(),)).fetchone()[0]
+pid_ars = con.execute("SELECT id FROM proyecciones WHERE local='Arsenal' AND fecha=? AND lado='over'",
+                      (hoy.isoformat(),)).fetchone()[0]
+for f in ((sab.isoformat(), "t", pid_ev, "E0|y|Everton|Wolves", "E0", sab.isoformat(), "15:00", "Everton", "Wolves",
+           "menos45", "menos", "under", 4.5, "Betano", 1.53, 2.40, 0.82, 0.61, 0.25, "limpio/limpio", "senal", None),
+          (sab.isoformat(), "t", pid_bay, "D1|y|Bayern|Mainz", "D1", sab.isoformat(), "15:00", "Bayern", "Mainz",
+           "menos45", "menos", "under", 4.5, "Betano", 3.65, 1.25, 0.38, 0.26, 0.40, "caliente/caliente derbi",
+           "dudosa", "modelo <55 %, derbi"),
+          (sab.isoformat(), "t", pid_ars, "E0|x|Arsenal|Chelsea", "E0", sab.isoformat(), "16:00", "Arsenal",
+           "Chelsea", "mas35", "mas", "over", 3.5, "Betano", 1.62, 2.20, 0.69, 0.58, 0.11, "caliente/caliente",
+           "senal", None)):
+    con.execute(f"INSERT INTO senales_publicadas ({cols}) VALUES ({','.join('?' * 22)})", f)
+con.execute("UPDATE senales_publicadas SET estado='acertada', valor_real=3 WHERE local='Everton'")
+con.execute("UPDATE senales_publicadas SET estado='fallada', valor_real=6 WHERE local='Bayern'")
 con.execute("DELETE FROM parametros")  # valores por defecto
 con.commit()
 con.close()
@@ -136,6 +156,22 @@ try:
     r2 = httpx.get(base + "/resultados?mercado=corners", headers=auth)
     chequear(r2.status_code == 200 and "En observación" in r2.text, "Resultados por mercado (corners en observación)")
     chequear(r.headers.get("x-robots-tag", "").startswith("noindex"), "no indexable")
+    # jornadas
+    r = httpx.get(base + "/jornadas", headers=auth)
+    chequear(r.status_code == 200 and f"/jornada/{sab.isoformat()}" in r.text and "Jornadas" in r.text,
+             "índice de jornadas")
+    r = httpx.get(base + f"/jornada/{sab.isoformat()}", headers=auth)
+    t = r.text
+    chequear(r.status_code == 200 and "Menos 4.5 tarjetas" in t and "Más 2.5 / 3.5 tarjetas" in t,
+             "página de la jornada con las dos tablas")
+    chequear("✓ acierto" in t and "✗ fallo" in t and "pendiente" in t and "Dudosa" in t, "resultado por señal")
+    chequear("+0,53 u" in t and "-0,47 u" in t,
+             "resumen: solo señal +0,53 u; con dudosas −0,47 u")
+    chequear("61 %" in t and "82 %" in t and "+25 %" in t, "prob. modelo, prob. casa y valor esperado")
+    chequear(httpx.get(base + f"/jornada/{(sab + timedelta(days=1)).isoformat()}", headers=auth,
+                       follow_redirects=False).status_code == 302, "un domingo redirige al sábado de la jornada")
+    chequear(httpx.get(base + "/jornada/abc", headers=auth).status_code == 404, "fecha inválida: 404")
+    chequear(httpx.get(base + "/jornadas").status_code == 401, "jornadas con clave")
 finally:
     srv.terminate()
     salida = srv.communicate(timeout=10)[0].decode(errors="replace")

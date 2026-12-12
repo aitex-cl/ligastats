@@ -4,7 +4,7 @@ from __future__ import annotations
 import logging
 from datetime import date, timedelta
 
-from . import config, db
+from . import config, db, publicadas
 from .modelo import prob_sin_margen, valor_real
 
 log = logging.getLogger(__name__)
@@ -27,7 +27,7 @@ def _gana(lado, linea, real):
 def liquidar(hoy: date | None = None) -> dict:
     hoy = hoy or date.today()
     resumen = {"proyecciones_liquidadas": 0, "acertadas": 0, "falladas": 0, "nulas": 0,
-               "apuestas_liquidadas": 0}
+               "apuestas_liquidadas": 0, "senales_publicadas_liquidadas": 0}
     with db.conexion() as con:
         pendientes = con.execute(
             "SELECT * FROM proyecciones WHERE estado='pendiente' AND fecha <= ?",
@@ -83,4 +83,5 @@ def liquidar(hoy: date | None = None) -> dict:
                 "liquidado_por='auto' WHERE id=? AND estado='pendiente'",
                 (estado, ganancia, cierre, clv, db.ahora(), a["id"]))
             resumen["apuestas_liquidadas"] += 1
+        resumen["senales_publicadas_liquidadas"] = publicadas.liquidar(con)
     return resumen

@@ -85,3 +85,18 @@ Muestra tres valores para cargar en GitHub (Settings → Secrets and variables �
   la apuesta. Luego, botones **Ganada / Perdida / Anulada** (también en Mis apuestas); el resultado manual manda.
 - **Resultados → A cuotas reales de la casa:** simula 1 unidad por línea jugada con cuotas guardadas
   (solo lados que convenían / siempre el lado del foco) y compara modelo vs. casa sin margen.
+
+## Novedades v1.5 — señales publicadas por jornada
+- Tabla `senales_publicadas`: las señales de tarjetas **menos 4.5** (partidos tranquilos) y **más 2.5 / 3.5**
+  (partidos calientes) quedan en la base, congeladas al registrarse (antes del inicio del partido) y se liquidan
+  solas con el resultado. Jornada = sábado (sábado a lunes; martes a viernes cuentan para el sábado siguiente).
+- Reglas (ajustables con `ajustar_parametro`): cuota ≥ `SENAL_CUOTA_MIN` (1,50) y prob. × cuota ≥ 1 + `SENAL_VE_MIN`
+  (1,05). Menos 4.5 pasa a "dudosa" si prob. < `SENAL_PROB_MIN` (55 %), derbi o equipo caliente. Más exige equipo
+  caliente o derbi y prob. ≥ 55 %.
+- Tabla `ranking_tarjetas`: tarjetas por partido de cada equipo en la temporada (roja = 2) y clase por tercio de
+  su liga (caliente / normal / limpio). Se recalcula en cada `diario` (también `actualizar ranking`).
+- MCP: `registrar_senal`, `senales_jornada` (`jornada='indice'` lista todas), `ranking_tarjetas`;
+  `revisar_senales` ahora devuelve `casa_cuota_menos` / `casa_cuota_mas` (última cuota guardada de la línea) y
+  acepta `con_cuotas_casa=true`.
+- Panel: **Jornadas** (`/jornadas`) y una página por jornada (`/jornada/AAAA-MM-DD`) con las dos tablas,
+  el resumen de la jornada y el acumulado por indicador.

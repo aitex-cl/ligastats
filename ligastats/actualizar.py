@@ -1,8 +1,8 @@
 """Punto de entrada de las tareas programadas.
 
-    python -m ligastats.actualizar diario     # descargar + cargar + liquidar + señales
+    python -m ligastats.actualizar diario     # descargar + cargar + liquidar + ranking + señales
     python -m ligastats.actualizar backtest   # backtest completo (semanal)
-    python -m ligastats.actualizar <tarea>    # descargar | cargar | liquidar | senales | cobertura
+    python -m ligastats.actualizar <tarea>    # descargar | cargar | liquidar | senales | ranking | cobertura
 """
 from __future__ import annotations
 
@@ -13,9 +13,9 @@ import logging
 import sys
 import traceback
 
-from . import backtest, cargar, config, db, descargar, liquidar, senales
+from . import backtest, cargar, config, db, descargar, liquidar, ranking, senales
 
-TAREAS = ("diario", "descargar", "cargar", "liquidar", "senales", "backtest", "cobertura")
+TAREAS = ("diario", "descargar", "cargar", "liquidar", "senales", "ranking", "backtest", "cobertura")
 
 log = logging.getLogger("ligastats")
 
@@ -29,6 +29,8 @@ def _correr(tarea: str) -> dict:
         return liquidar.liquidar()
     if tarea == "senales":
         return senales.generar()
+    if tarea == "ranking":
+        return ranking.calcular()
     if tarea == "cobertura":
         return {"cobertura": cargar.cobertura()}
     if tarea == "backtest":
@@ -38,6 +40,7 @@ def _correr(tarea: str) -> dict:
     if tarea == "diario":
         out = {"descargar": descargar.descargar(), "cargar": cargar.cargar()}
         out["liquidar"] = liquidar.liquidar()
+        out["ranking"] = ranking.calcular()
         out["senales"] = senales.generar()
         return out
     raise ValueError(f"tarea desconocida: {tarea}")
