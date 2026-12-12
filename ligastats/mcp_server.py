@@ -18,11 +18,11 @@ from mcp.types import ToolAnnotations
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.responses import JSONResponse
 
-from . import apuestas, backtest, cargar, config, cuotas, db, rendimiento, senales
+from . import apuestas, backtest, cargar, config, cuotas, db, publicadas, ranking, rendimiento, senales
 
 LECTURA = ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False)
 ESCRITURA = ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=False)
-TAREAS_PERMITIDAS = ("diario", "descargar", "cargar", "liquidar", "senales", "backtest")
+TAREAS_PERMITIDAS = ("diario", "descargar", "cargar", "liquidar", "senales", "ranking", "backtest")
 
 mcp = FastMCP(
     "LigaStats",
@@ -35,7 +35,10 @@ mcp = FastMCP(
         "jugadores no se apuestan. Al evaluar resultados, comparar siempre el acierto con el mínimo que exige "
         "la cuota (1/cuota). "
         "Las proyecciones se congelan al crearse y se liquidan solas con el resultado. Tarjetas: roja = 2. "
-        "Los nombres de equipo son los de football-data.co.uk (p. ej. 'Man City', 'Ath Bilbao')."),
+        "Los nombres de equipo son los de football-data.co.uk (p. ej. 'Man City', 'Ath Bilbao'). "
+        "Señales publicadas: solo tarjetas 'menos 4.5' (menos45) y 'más 2.5 / 3.5' (mas25, mas35). Se registran "
+        "antes del partido con registrar_senal (quedan congeladas y se liquidan solas) y se consultan con "
+        "senales_jornada; cada jornada tiene su página en stat.aitex.cl/jornada/AAAA-MM-DD (sábado)."),
     host=config.MCP_HOST, port=config.MCP_PORT, stateless_http=True, json_response=True,
     transport_security=TransportSecuritySettings(
         enable_dns_rebinding_protection=True,
@@ -153,16 +156,25 @@ def revisar_senales(desde: str | None = None, hasta: str | None = None, liga: st
                     mercado: Literal["goles", "tarjetas", "corners"] | None = None,
                     tipo: Literal["senal", "candidata", "proyeccion"] | None = None,
                     estado: Literal["pendiente", "acertada", "fallada", "nula"] | None = None,
-                    limite: int = 100) -> list[dict]:
-    """Historial de proyecciones con su resultado real. Fechas en formato AAAA-MM-DD."""
-    sql = ("SELECT id, fecha, liga, local, visita, mercado, linea, lado, tipo, prob, cuota_minima, "
-           "cuota_mercado, valor, estado, valor_real, version_modelo FROM proyecciones WHERE 1=1")
+                    con_cuotas_casa: bool = False, limite: int = 100) -> list[dict]:
+    """Historial de proyecciones con su resultado real. Fechas en formato AAAA-MM-DD. Incluye la última cuota
+    guardada de la casa para esa línea (casa_cuota_menos / casa_cuota_mas, ambas caras de la línea);
+    con_cuotas_casa=true devuelve solo las líneas con cuotas guardadas. Máximo 500 filas."""
+    sql = ("SELECT p.id, p.fecha, p.hora, p.liga, p.local, p.visita, p.mercado, p.linea, p.lado, p.tipo, p.prob, "
+           "p.cuota_minima, p.cuota_mercado, p.valor, p.estado, p.valor_real, p.version_modelo, "
+           "c.cuota_menos AS casa_cuota_menos, c.cuota_mas AS casa_cuota_mas, c.casa AS casa, "
+           "c.creado_en AS casa_cuota_guardada_en "
+           "FROM proyecciones p LEFT JOIN cuotas_casa c ON c.id = ("
+           "SELECT MAX(id) FROM cuotas_casa x WHERE x.partido_id = p.partido_id AND x.mercado = p.mercado "
+           "AND x.linea = p.linea) WHERE 1=1")
     args = []
-    for col, val, op in (("fecha", desde, ">="), ("fecha", hasta, "<="), ("liga", liga, "="),
-                         ("mercado", mercado, "="), ("tipo", tipo, "="), ("estado", estado, "=")):
+    for col, val, op in (("p.fecha", desde, ">="), ("p.fecha", hasta, "<="), ("p.liga", liga, "="),
+                         ("p.mercado", mercado, "="), ("p.tipo", tipo, "="), ("p.estado", estado, "=")):
         if val:
             sql += f" AND {col} {op} ?"; args.append(val)
-    return _filas(sql + " ORDER BY fecha DESC, id DESC LIMIT ?", (*args, min(limite, 500)))
+    if con_cuotas_casa:
+        sql += " AND c.id IS NOT NULL"
+    return _filas(sql + " ORDER BY p.fecha DESC, p.id DESC LIMIT ?", (*args, min(limite, 500)))
 
 
 @mcp.tool(annotations=LECTURA)
@@ -266,6 +278,51 @@ def registrar_cierre(apuesta_id: int, cuota_cierre: float) -> dict:
     return {"ok": True, "apuesta_id": apuesta_id, "clv": clv}
 
 
+@mcp.tool(annotations=ESCRITURA)
+def registrar_senal(proyeccion_id: int, indicador: Literal["menos45", "mas25", "mas35"], cuota: float,
+                    casa: str = "Betano", tipo: Literal["senal", "dudosa"] = "senal", clase: str | None = None,
+                    nota: str | None = None, derbi: bool = False, cuota_contraria: float | None = None) -> dict:
+    """Publica una señal de tarjetas de la jornada (solo antes del inicio del partido). Indicadores: menos45
+    (partidos tranquilos), mas25 / mas35 (partidos calientes; usar la línea más alta que cumpla).
+    proyeccion_id puede ser cualquier proyección de tarjetas del partido: se toma la de la línea y lado del
+    indicador. cuota = cuota de la casa para ese lado; cuota_contraria = la del otro lado (si no se pasa, se usa
+    la última guardada con guardar_cuotas) para la prob. de la casa sin margen. clase se calcula sola con el
+    ranking de tarjetas ('local/visita', p. ej. 'limpio/normal'); se puede pasar a mano; derbi=true la marca.
+    Reglas: cuota ≥ 1,50 y prob. × cuota ≥ 1,05; menos45 pasa a 'dudosa' si prob. < 55 %, derbi o equipo
+    caliente; más exige equipo caliente o derbi y prob. ≥ 55 %. Una señal de 'menos' y una de 'más' por partido;
+    repetir la misma no la duplica. Quedan congeladas y se liquidan solas. Devuelve el enlace de la jornada."""
+    try:
+        return publicadas.registrar(proyeccion_id, indicador, cuota, casa, tipo, clase, nota, derbi, cuota_contraria)
+    except ValueError as e:
+        return {"error": str(e)}
+
+
+@mcp.tool(annotations=LECTURA)
+def senales_jornada(jornada: str | None = None) -> dict:
+    """Señales publicadas de una jornada con su resultado (tarjetas reales, acertada/fallada) y el resumen por
+    indicador (señales, aciertos, %, unidades a 1 u por señal), más el acumulado hasta esa jornada.
+    jornada = el sábado (AAAA-MM-DD); cualquier fecha del fin de semana sirve. Sin jornada: la última.
+    Con jornada='indice' devuelve la lista de todas las jornadas."""
+    if jornada == "indice":
+        return {"jornadas": publicadas.jornadas()}
+    try:
+        return publicadas.jornada(jornada)
+    except ValueError:
+        return {"error": "jornada debe ser una fecha AAAA-MM-DD"}
+
+
+@mcp.tool(annotations=LECTURA)
+def ranking_tarjetas(liga: str | None = None, temporada: str | None = None) -> dict:
+    """Ranking de equipos por tarjetas en la temporada (roja = 2): tarjetas del partido, propias y del rival por
+    partido, % de partidos con 5+ y clase por tercil de su liga (caliente / normal / limpio). Se recalcula en
+    cada actualización diaria. temporada en formato football-data (p. ej. '2627'); por defecto la actual."""
+    filas = ranking.tabla(liga, temporada=temporada)
+    if not filas and not temporada:
+        ranking.calcular()
+        filas = ranking.tabla(liga)
+    return {"temporada": temporada or config.temporada_actual(), "equipos": filas}
+
+
 @mcp.tool(annotations=LECTURA)
 def ver_parametros() -> dict:
     """Parámetros actuales de las señales, rangos permitidos e historial de cambios."""
@@ -283,7 +340,8 @@ def ver_parametros() -> dict:
 @mcp.tool(annotations=ESCRITURA)
 def ajustar_parametro(nombre: Literal["MERCADOS_APUESTA", "MERCADO_PRINCIPAL", "MARGEN_VALOR",
                                       "MARGEN_CUOTA_MINIMA", "CUOTA_PISO", "PROB_CANDIDATA",
-                                      "CUOTA_MAX_CANDIDATA", "LIGAS_EXCLUIDAS", "LADOS_FOCO"],
+                                      "CUOTA_MAX_CANDIDATA", "LIGAS_EXCLUIDAS", "LADOS_FOCO",
+                                      "SENAL_CUOTA_MIN", "SENAL_VE_MIN", "SENAL_PROB_MIN"],
                       valor: str, motivo: str | None = None) -> dict:
     """Ajusta un parámetro de las señales dentro de su rango permitido (ver_parametros). Rige para las
     proyecciones que se generen desde ahora; las ya creadas no cambian. MERCADOS_APUESTA, LIGAS_EXCLUIDAS
@@ -300,7 +358,8 @@ def ajustar_parametro(nombre: Literal["MERCADOS_APUESTA", "MERCADO_PRINCIPAL", "
 
 
 @mcp.tool(annotations=ESCRITURA)
-def ejecutar_actualizacion(tarea: Literal["diario", "descargar", "cargar", "liquidar", "senales", "backtest"]) -> dict:
+def ejecutar_actualizacion(tarea: Literal["diario", "descargar", "cargar", "liquidar", "senales", "ranking",
+                                          "backtest"]) -> dict:
     """Lanza en segundo plano una de las tareas definidas. El resultado se ve luego en estado_sistema."""
     if tarea not in TAREAS_PERMITIDAS:
         return {"error": "tarea no permitida"}
